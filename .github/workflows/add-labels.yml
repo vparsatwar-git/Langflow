@@ -12,6 +12,7 @@ jobs:
       issues: write
     steps:
       - name: Manage LGTM Review Label
+        if: ${{ !github.event.pull_request.head.repo.fork }}
         uses: actions/github-script@v8
         with:
           script: |
@@ -63,3 +64,28 @@ jobs:
                 console.log(`No ${LGTM_LABEL} label to remove`);
               }
             }
+
+      # Fork PRs run with a restricted GITHUB_TOKEN that cannot write labels.
+      # Persist the event payload so the companion add-labels-fork workflow
+      # (triggered via workflow_run from the base repo context) can apply the
+      # label on our behalf.
+      - name: Save review event for fork bridge
+        if: ${{ github.event.pull_request.head.repo.fork }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+        run: |
+          mkdir -p review-event
+          jq -n \
+            --arg pr "$PR_NUMBER" \
+            --arg state "$REVIEW_STATE" \
+            '{pr_number: ($pr | tonumber), review_state: $state}' \
+            > review-event/payload.json
+
+      - name: Upload review event artifact
+        if: ${{ github.event.pull_request.head.repo.fork }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-event
+          path: review-event/
+          retention-days: 1
