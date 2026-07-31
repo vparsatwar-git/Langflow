@@ -155,6 +155,8 @@ Replace the following placeholders with the actual values for your S3 instance:
 * `S3_REGION`: The AWS region where your bucket is located, such as `us-east-2`.
 
 Your AWS credentials must have the necessary permissions to perform the required S3 operations for your use case, such as reading, writing, and deleting files in S3.
+These variables configure Langflow's platform storage. **Read File** and **Write File** don't use its credentials or bucket.
+Enter external credentials and a bucket in each component. A blank region uses `AWS_DEFAULT_REGION` or `AWS_REGION`.
 This example policy allows basic CRUD operations on S3 objects.
 
 ```json

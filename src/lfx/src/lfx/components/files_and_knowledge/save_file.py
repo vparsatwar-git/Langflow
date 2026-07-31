@@ -145,7 +145,7 @@ class SaveToFileComponent(Component):
         SecretStrInput(
             name="aws_access_key_id",
             display_name="AWS Access Key ID",
-            info="AWS Access key ID.",
+            info="AWS access key ID for the external bucket.",
             show=_is_default_storage("AWS"),
             advanced=not _is_default_storage("AWS"),
             required=True,
@@ -153,7 +153,7 @@ class SaveToFileComponent(Component):
         SecretStrInput(
             name="aws_secret_access_key",
             display_name="AWS Secret Key",
-            info="AWS Secret Key.",
+            info="AWS secret key for the external bucket.",
             show=_is_default_storage("AWS"),
             advanced=not _is_default_storage("AWS"),
             required=True,
@@ -161,7 +161,7 @@ class SaveToFileComponent(Component):
         StrInput(
             name="bucket_name",
             display_name="S3 Bucket Name",
-            info="Enter the name of the S3 bucket.",
+            info="External S3 bucket name. Platform storage buckets are unavailable.",
             show=_is_default_storage("AWS"),
             advanced=not _is_default_storage("AWS"),
             required=True,
@@ -169,7 +169,7 @@ class SaveToFileComponent(Component):
         StrInput(
             name="aws_region",
             display_name="AWS Region",
-            info="AWS region (e.g., us-east-1, eu-west-1).",
+            info="AWS region. Uses AWS_DEFAULT_REGION or AWS_REGION when blank.",
             show=_is_default_storage("AWS"),
             advanced=not _is_default_storage("AWS"),
         ),
@@ -226,9 +226,18 @@ class SaveToFileComponent(Component):
         """Update build configuration to show/hide fields based on storage location selection."""
         # Update options dynamically based on cloud environment
         # This ensures options are refreshed when build_config is updated
+        is_cloud = is_astra_cloud_environment()
         if "storage_location" in build_config:
             updated_options = _get_storage_location_options()
             build_config["storage_location"]["options"] = updated_options
+            if is_cloud:
+                selected_value = build_config["storage_location"].get("value")
+                selected_names = {
+                    location.get("name") for location in selected_value or [] if isinstance(location, dict)
+                }
+                allowed_names = {option["name"] for option in updated_options}
+                if not selected_names or not selected_names.issubset(allowed_names):
+                    build_config["storage_location"]["value"] = _get_default_storage_location()
 
         # When tool_mode is toggled, hide storage-specific format dropdowns
         # (the agent uses the unified file_format input instead)
@@ -244,6 +253,13 @@ class SaveToFileComponent(Component):
 
         # Extract selected storage location
         selected = [location["name"] for location in field_value] if isinstance(field_value, list) else []
+        if is_cloud:
+            allowed_names = {option["name"] for option in _get_storage_location_options()}
+            if not selected or not set(selected).issubset(allowed_names):
+                field_value = _get_default_storage_location()
+                selected = [field_value[0]["name"]]
+                if "storage_location" in build_config:
+                    build_config["storage_location"]["value"] = field_value
 
         # Hide all dynamic fields first
         dynamic_fields = [
@@ -668,6 +684,9 @@ class SaveToFileComponent(Component):
         file_path = enforce_local_file_access(file_path, scope_ids=scope_ids)
         if not file_path.parent.exists():
             file_path.parent.mkdir(parents=True, exist_ok=True)
+        append_mode = bool(getattr(self, "append_mode", False))
+        supports_append = self._is_plain_text_format(file_format)
+        should_append = append_mode and supports_append and file_path.exists()
 
         # Save the input to file based on type
         if self._get_input_type() == "DataFrame":
@@ -698,7 +717,7 @@ class SaveToFileComponent(Component):
         # accumulated content — so the staging file is preserved when appending.
         settings = get_settings_service().settings
         if settings.storage_type != "local":
-            if not getattr(self, "append_mode", False):
+            if not (append_mode and supports_append):
                 with contextlib.suppress(OSError):
                     file_path.unlink()
             destination = upload_result.path if upload_result is not None else file_path.name
@@ -707,11 +726,7 @@ class SaveToFileComponent(Component):
                 if upload_result is not None and upload_result.provider
                 else settings.storage_type
             ).upper()
-            action = (
-                "appended to"
-                if getattr(self, "append_mode", False) and self._is_plain_text_format(file_format)
-                else "saved successfully as"
-            )
+            action = "appended to" if should_append else "saved successfully as"
             return Message(text=f"{self._get_input_type()} {action} '{destination}' in {provider} storage")
 
         # Local storage: the staged file is the durable artifact — keep it and
@@ -721,69 +736,10 @@ class SaveToFileComponent(Component):
 
     async def _save_to_aws(self) -> Message:
         """Save file to AWS S3 using S3 functionality."""
-        import os
+        from lfx.base.data.cloud_storage_utils import create_s3_client, resolve_aws_s3_config
 
-        import boto3
-
-        from lfx.base.data.cloud_storage_utils import create_s3_client, validate_aws_credentials
-
-        # Get AWS credentials from component inputs or fall back to environment variables
-        aws_access_key_id = getattr(self, "aws_access_key_id", None)
-        if aws_access_key_id and hasattr(aws_access_key_id, "get_secret_value"):
-            aws_access_key_id = aws_access_key_id.get_secret_value()
-        if not aws_access_key_id:
-            aws_access_key_id = os.getenv("AWS_ACCESS_KEY_ID")
-
-        aws_secret_access_key = getattr(self, "aws_secret_access_key", None)
-        if aws_secret_access_key and hasattr(aws_secret_access_key, "get_secret_value"):
-            aws_secret_access_key = aws_secret_access_key.get_secret_value()
-        if not aws_secret_access_key:
-            aws_secret_access_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-
-        bucket_name = getattr(self, "bucket_name", None)
-        if not bucket_name:
-            # Try to get from storage service settings
-            settings = get_settings_service().settings
-            bucket_name = settings.object_storage_bucket_name
-
-        # Validate AWS credentials
-        if not aws_access_key_id:
-            msg = (
-                "AWS Access Key ID is required for S3 storage. Provide it as a component input "
-                "or set AWS_ACCESS_KEY_ID environment variable."
-            )
-            raise ValueError(msg)
-        if not aws_secret_access_key:
-            msg = (
-                "AWS Secret Key is required for S3 storage. Provide it as a component input "
-                "or set AWS_SECRET_ACCESS_KEY environment variable."
-            )
-            raise ValueError(msg)
-        if not bucket_name:
-            msg = (
-                "S3 Bucket Name is required for S3 storage. Provide it as a component input "
-                "or set LANGFLOW_OBJECT_STORAGE_BUCKET_NAME environment variable."
-            )
-            raise ValueError(msg)
-
-        # Validate AWS credentials
-        validate_aws_credentials(self)
-
-        # Create S3 client
-        s3_client = create_s3_client(self)
-        client_config: dict[str, Any] = {
-            "aws_access_key_id": str(aws_access_key_id),
-            "aws_secret_access_key": str(aws_secret_access_key),
-        }
-
-        # Get region from component input, environment variable, or settings
-        aws_region = getattr(self, "aws_region", None)
-        if not aws_region:
-            aws_region = os.getenv("AWS_DEFAULT_REGION") or os.getenv("AWS_REGION")
-        if aws_region:
-            client_config["region_name"] = str(aws_region)
-
-        s3_client = boto3.client("s3", **client_config)
+        config = resolve_aws_s3_config(self)
+        s3_client = create_s3_client(self, config=config)
 
         # Extract content
         content = self._extract_content_for_upload()
@@ -797,8 +753,9 @@ class SaveToFileComponent(Component):
         path_segments = []
         if hasattr(self, "s3_prefix") and self.s3_prefix:
             path_segments.append(self.s3_prefix.rstrip("/"))
-        if self.user_id:
-            path_segments.append(str(self.user_id))
+        user_id = str(self.user_id or "").strip()
+        if user_id and user_id != "None":
+            path_segments.append(user_id)
         path_segments.append(file_name)
         file_path = "/".join(path_segments)
 
@@ -813,8 +770,8 @@ class SaveToFileComponent(Component):
 
         try:
             # Upload to S3
-            s3_client.upload_file(temp_file_path, bucket_name, file_path)
-            s3_url = f"s3://{bucket_name}/{file_path}"
+            s3_client.upload_file(temp_file_path, config.bucket_name, file_path)
+            s3_url = f"s3://{config.bucket_name}/{file_path}"
             return Message(text=f"File successfully uploaded to {s3_url}")
         finally:
             # Clean up temp file

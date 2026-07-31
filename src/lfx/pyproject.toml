@@ -68,6 +68,8 @@ dependencies = [
     # components only via langflow-base[complete]; declared here so a standalone
     # ``pip install lfx`` ships a working data_source set.
     "beautifulsoup4>=4.12.3,<5.0.0",
+    "boto3>=1.43.46,<2.0.0",
+    "requests>=2.33.0,<3.0.0",
 ]
 
 [project.optional-dependencies]

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from lfx.components.data_source.sql_executor import SQLComponent
     from lfx.components.data_source.url import URLComponent
     from lfx.components.data_source.web_search import WebSearchComponent
+    from lfx.components.data_source.xquik import XquikComponent
 
 _dynamic_imports = {
     "APIRequestComponent": "api_request",
@@ -22,9 +23,10 @@ _dynamic_imports = {
     "MockDataGeneratorComponent": "mock_data",
     "NewsSearchComponent": "news_search",
     "RSSReaderComponent": "rss",
+    "SQLComponent": "sql_executor",
     "URLComponent": "url",
     "WebSearchComponent": "web_search",
-    "SQLComponent": "sql_executor",
+    "XquikComponent": "xquik",
 }
 
 __all__ = [
@@ -37,6 +39,7 @@ __all__ = [
     "SQLComponent",
     "URLComponent",
     "WebSearchComponent",
+    "XquikComponent",
 ]
 
 

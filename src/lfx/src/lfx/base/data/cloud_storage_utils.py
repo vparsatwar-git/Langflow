@@ -7,9 +7,72 @@ to avoid code duplication.
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import dataclass, field
 from typing import Any
 
 from lfx.utils.secrets import secret_value_to_str
+
+
+@dataclass(frozen=True, slots=True)
+class S3Config:
+    """Resolved AWS S3 settings without exposing credentials in representations."""
+
+    access_key_id: str = field(repr=False)
+    secret_access_key: str = field(repr=False)
+    bucket_name: str
+    region_name: str | None = None
+
+
+def _non_empty_text(value: Any) -> str | None:
+    value = secret_value_to_str(value, strip=True)
+    return value or None
+
+
+def _platform_s3_bucket_name() -> str | None:
+    """Return the platform storage bucket when the S3 backend is active."""
+    from lfx.services.deps import get_settings_service
+
+    settings_service = get_settings_service()
+    if settings_service is None:
+        return None
+
+    settings = settings_service.settings
+    if _non_empty_text(getattr(settings, "storage_type", None)) != "s3":
+        return None
+    return _non_empty_text(getattr(settings, "object_storage_bucket_name", None))
+
+
+def resolve_aws_s3_config(component: Any) -> S3Config:
+    """Resolve external AWS S3 settings without exposing platform storage."""
+    access_key_id = _non_empty_text(getattr(component, "aws_access_key_id", None))
+    secret_access_key = _non_empty_text(getattr(component, "aws_secret_access_key", None))
+    bucket_name = _non_empty_text(getattr(component, "bucket_name", None))
+    region_name = (
+        _non_empty_text(getattr(component, "aws_region", None))
+        or _non_empty_text(os.getenv("AWS_DEFAULT_REGION"))
+        or _non_empty_text(os.getenv("AWS_REGION"))
+    )
+
+    if not access_key_id:
+        msg = "AWS Access Key ID is required for S3 storage. Provide it as a component input."
+        raise ValueError(msg)
+    if not secret_access_key:
+        msg = "AWS Secret Key is required for S3 storage. Provide it as a component input."
+        raise ValueError(msg)
+    if not bucket_name:
+        msg = "S3 Bucket Name is required for S3 storage. Provide it as a component input."
+        raise ValueError(msg)
+    if bucket_name == _platform_s3_bucket_name():
+        msg = "Platform object storage is unavailable to components. Provide an external S3 bucket."
+        raise ValueError(msg)
+
+    return S3Config(
+        access_key_id=access_key_id,
+        secret_access_key=secret_access_key,
+        bucket_name=bucket_name,
+        region_name=region_name,
+    )
 
 
 def validate_aws_credentials(component: Any) -> None:
@@ -21,22 +84,15 @@ def validate_aws_credentials(component: Any) -> None:
     Raises:
         ValueError: If any required credential is missing
     """
-    if not getattr(component, "aws_access_key_id", None):
-        msg = "AWS Access Key ID is required for S3 storage"
-        raise ValueError(msg)
-    if not getattr(component, "aws_secret_access_key", None):
-        msg = "AWS Secret Key is required for S3 storage"
-        raise ValueError(msg)
-    if not getattr(component, "bucket_name", None):
-        msg = "S3 Bucket Name is required for S3 storage"
-        raise ValueError(msg)
+    resolve_aws_s3_config(component)
 
 
-def create_s3_client(component: Any):
+def create_s3_client(component: Any, *, config: S3Config | None = None) -> Any:
     """Create and return a configured boto3 S3 client.
 
     Args:
         component: Component instance with AWS credential attributes
+        config: Previously resolved AWS S3 settings
 
     Returns:
         boto3 S3 client instance
@@ -50,13 +106,14 @@ def create_s3_client(component: Any):
         msg = "boto3 is not installed. Please install it using `uv pip install boto3`."
         raise ImportError(msg) from e
 
+    resolved = config or resolve_aws_s3_config(component)
     client_config = {
-        "aws_access_key_id": component.aws_access_key_id,
-        "aws_secret_access_key": component.aws_secret_access_key,
+        "aws_access_key_id": resolved.access_key_id,
+        "aws_secret_access_key": resolved.secret_access_key,
     }
 
-    if hasattr(component, "aws_region") and component.aws_region:
-        client_config["region_name"] = component.aws_region
+    if resolved.region_name:
+        client_config["region_name"] = resolved.region_name
 
     return boto3.client("s3", **client_config)
 

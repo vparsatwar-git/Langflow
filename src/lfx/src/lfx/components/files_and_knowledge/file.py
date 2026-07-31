@@ -21,6 +21,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+import pandas as pd
+
 from lfx.base.data.base_file import BaseFileComponent
 from lfx.base.data.storage_utils import parse_storage_path, read_file_bytes, validate_image_content_type
 from lfx.base.data.utils import TEXT_FILE_TYPES, parallel_load_data, parse_text_file_to_data
@@ -28,7 +30,7 @@ from lfx.inputs import SortableListInput
 from lfx.inputs.inputs import DropdownInput, MessageTextInput, StrInput
 from lfx.io import BoolInput, FileInput, IntInput, Output, SecretStrInput
 from lfx.schema.data import Data
-from lfx.schema.dataframe import DataFrame  # noqa: TC001
+from lfx.schema.dataframe import DataFrame
 from lfx.schema.message import Message
 from lfx.services.deps import get_settings_service, get_storage_service
 from lfx.utils.async_helpers import run_until_complete
@@ -41,6 +43,16 @@ def _get_storage_location_options():
     if is_astra_cloud_environment():
         return all_options
     return [{"name": "Local", "icon": "hard-drive"}, *all_options]
+
+
+def _get_default_storage_location() -> list[dict[str, str]]:
+    """Return a supported default storage selection."""
+    return [_get_storage_location_options()[0]]
+
+
+def _is_default_storage(storage_name: str) -> bool:
+    """Check whether a storage type is the default selection."""
+    return _get_default_storage_location()[0]["name"] == storage_name
 
 
 class FileComponent(BaseFileComponent):
@@ -56,6 +68,10 @@ class FileComponent(BaseFileComponent):
 
     # Extensions that can be processed without Docling (using standard text parsing)
     TEXT_EXTENSIONS = TEXT_FILE_TYPES
+
+    # Structured formats handled by dedicated standard parsers.
+    STANDARD_STRUCTURED_EXTENSIONS = ["xlsx"]
+    XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
     # Extensions that require Docling for processing (images, advanced office formats, etc.)
     DOCLING_ONLY_EXTENSIONS = [
@@ -77,7 +93,6 @@ class FileComponent(BaseFileComponent):
         "pptx",
         "tiff",
         "xls",
-        "xlsx",
         "xhtml",
         "webp",
     ]
@@ -85,8 +100,11 @@ class FileComponent(BaseFileComponent):
     # Docling-supported/compatible extensions; TEXT_FILE_TYPES are supported by the base loader.
     VALID_EXTENSIONS = [
         *TEXT_EXTENSIONS,
+        *STANDARD_STRUCTURED_EXTENSIONS,
         *DOCLING_ONLY_EXTENSIONS,
     ]
+
+    _SOURCE_FILE_PATH_FIELDNAME = "_source_file_path"
 
     # Fixed export settings used when markdown export is requested.
     EXPORT_FORMAT = "Markdown"
@@ -99,6 +117,7 @@ class FileComponent(BaseFileComponent):
             input_item.real_time_refresh = True
             input_item.tool_mode = False  # Disable tool mode for file upload input
             input_item.required = False  # Make it optional so it doesn't error in tool mode
+            input_item.show = _is_default_storage("Local")
             break
 
     inputs = [
@@ -110,7 +129,7 @@ class FileComponent(BaseFileComponent):
             options=_get_storage_location_options(),
             real_time_refresh=True,
             limit=1,
-            value=[{"name": "Local", "icon": "hard-drive"}],
+            value=_get_default_storage_location(),
             advanced=True,
         ),
         *_base_inputs,
@@ -123,47 +142,47 @@ class FileComponent(BaseFileComponent):
             ),
             show=False,
             advanced=True,
-            tool_mode=True,  # Required for Toolset toggle, but _get_tools() ignores this parameter
+            tool_mode=True,
             required=False,
         ),
         # AWS S3 specific inputs
         SecretStrInput(
             name="aws_access_key_id",
             display_name="AWS Access Key ID",
-            info="AWS Access key ID.",
-            show=False,
-            advanced=False,
+            info="AWS access key ID for the external bucket.",
+            show=_is_default_storage("AWS"),
+            advanced=not _is_default_storage("AWS"),
             required=True,
         ),
         SecretStrInput(
             name="aws_secret_access_key",
             display_name="AWS Secret Key",
-            info="AWS Secret Key.",
-            show=False,
-            advanced=False,
+            info="AWS secret key for the external bucket.",
+            show=_is_default_storage("AWS"),
+            advanced=not _is_default_storage("AWS"),
             required=True,
         ),
         StrInput(
             name="bucket_name",
             display_name="S3 Bucket Name",
-            info="Enter the name of the S3 bucket.",
-            show=False,
-            advanced=False,
+            info="External S3 bucket name. Platform storage buckets are unavailable.",
+            show=_is_default_storage("AWS"),
+            advanced=not _is_default_storage("AWS"),
             required=True,
         ),
         StrInput(
             name="aws_region",
             display_name="AWS Region",
-            info="AWS region (e.g., us-east-1, eu-west-1).",
-            show=False,
-            advanced=False,
+            info="AWS region. Uses AWS_DEFAULT_REGION or AWS_REGION when blank.",
+            show=_is_default_storage("AWS"),
+            advanced=not _is_default_storage("AWS"),
         ),
         StrInput(
             name="s3_file_key",
             display_name="S3 File Key",
             info="The key (path) of the file in S3 bucket.",
-            show=False,
-            advanced=False,
+            show=_is_default_storage("AWS"),
+            advanced=not _is_default_storage("AWS"),
             required=True,
         ),
         # Google Drive specific inputs
@@ -171,16 +190,16 @@ class FileComponent(BaseFileComponent):
             name="service_account_key",
             display_name="GCP Credentials Secret Key",
             info="Your Google Cloud Platform service account JSON key as a secret string (complete JSON content).",
-            show=False,
-            advanced=False,
+            show=_is_default_storage("Google Drive"),
+            advanced=not _is_default_storage("Google Drive"),
             required=True,
         ),
         StrInput(
             name="file_id",
             display_name="Google Drive File ID",
             info=("The Google Drive file ID to read. The file must be shared with the service account email."),
-            show=False,
-            advanced=False,
+            show=_is_default_storage("Google Drive"),
+            advanced=not _is_default_storage("Google Drive"),
             required=True,
         ),
         BoolInput(
@@ -302,30 +321,39 @@ class FileComponent(BaseFileComponent):
         return self.get_tool_description()
 
     async def _get_tools(self) -> list:
-        """Override to create a tool without parameters.
+        """Create a tool with an optional file path.
 
-        The Read File component should use the files already uploaded via UI,
-        not accept file paths from the Agent (which wouldn't know the internal paths).
+        When no path is supplied, the tool reads files already uploaded via UI.
         """
         from langchain_core.tools import StructuredTool
-        from pydantic import BaseModel
+        from pydantic import BaseModel, Field
 
-        # Empty schema - no parameters needed
-        class EmptySchema(BaseModel):
-            """No parameters required - uses pre-uploaded files."""
+        class ReadFilesSchema(BaseModel):
+            """Optional path supplied by an Agent tool call."""
 
-        async def read_files_tool() -> str:
-            """Read the content of uploaded files."""
+            file_path_str: str | None = Field(
+                default=None,
+                description="Optional file path. Uses uploaded files when omitted.",
+            )
+
+        async def read_files_tool(file_path_str: str | None = None) -> str:
+            """Read a supplied path or the files uploaded through the UI."""
+            invocation = deepcopy(self)
+            invocation.advanced_mode = getattr(self, "advanced_mode", False)
+            vertex = self.get_vertex()
+            if vertex is not None:
+                invocation.set_vertex(vertex)
+            invocation.file_path_str = file_path_str
             try:
-                if getattr(self, "advanced_mode", False):
+                if getattr(invocation, "advanced_mode", False):
                     # In advanced mode, use the markdown output path so that the
                     # tool shares the same Docling processing as the advanced
                     # outputs rather than triggering a second subprocess via
                     # load_files_message.
-                    self.markdown = True
-                    result = self.load_files_markdown()
+                    invocation.markdown = True
+                    result = invocation.load_files_markdown()
                 else:
-                    result = self.load_files_message()
+                    result = invocation.load_files_message()
                 if hasattr(result, "get_text"):
                     return result.get_text()
                 if hasattr(result, "text"):
@@ -340,7 +368,7 @@ class FileComponent(BaseFileComponent):
             name="load_files_message",
             description=description,
             coroutine=read_files_tool,
-            args_schema=EmptySchema,
+            args_schema=ReadFilesSchema,
             handle_tool_error=True,
             tags=["load_files_message"],
             metadata={
@@ -378,15 +406,31 @@ class FileComponent(BaseFileComponent):
         field_name: str | None = None,
     ) -> dict[str, Any]:
         """Show/hide Advanced Parser and related fields based on selection context."""
+        is_cloud = is_astra_cloud_environment()
+
         # Update storage location options dynamically based on cloud environment
         if "storage_location" in build_config:
             updated_options = _get_storage_location_options()
             build_config["storage_location"]["options"] = updated_options
+            if is_cloud:
+                selected_value = build_config["storage_location"].get("value")
+                selected_names = {
+                    location.get("name") for location in selected_value or [] if isinstance(location, dict)
+                }
+                if not selected_names or not selected_names.issubset({option["name"] for option in updated_options}):
+                    build_config["storage_location"]["value"] = _get_default_storage_location()
+
+        if is_cloud:
+            self._disable_docling_fields_in_cloud(build_config)
 
         # Handle storage location selection
         if field_name == "storage_location":
             # Extract selected storage location
             selected = [location["name"] for location in field_value] if isinstance(field_value, list) else []
+            if is_cloud and (not selected or "Local" in selected):
+                selected = [_get_default_storage_location()[0]["name"]]
+                if "storage_location" in build_config:
+                    build_config["storage_location"]["value"] = _get_default_storage_location()
 
             # Hide all storage-specific fields first
             storage_fields = [
@@ -448,10 +492,7 @@ class FileComponent(BaseFileComponent):
         if field_name == "path":
             paths = self._path_value(build_config)
 
-            # Disable in cloud environments
-            if is_astra_cloud_environment():
-                self._disable_docling_fields_in_cloud(build_config)
-            else:
+            if not is_cloud:
                 # If all files can be processed by docling, do so
                 allow_advanced = all(not file_path.endswith((".csv", ".xlsx", ".parquet")) for file_path in paths)
                 build_config["advanced_mode"]["show"] = allow_advanced
@@ -470,10 +511,7 @@ class FileComponent(BaseFileComponent):
 
         # Docling Processing
         elif field_name == "advanced_mode":
-            # Disable in cloud environments - don't show Docling fields even if advanced_mode is toggled
-            if is_astra_cloud_environment():
-                self._disable_docling_fields_in_cloud(build_config)
-            else:
+            if not is_cloud:
                 docling_fields = (
                     "pipeline",
                     "ocr_engine",
@@ -487,11 +525,8 @@ class FileComponent(BaseFileComponent):
                         if field == "pipeline":
                             build_config[field]["advanced"] = not bool(field_value)
 
-        elif field_name == "pipeline":
-            # Disable in cloud environments - don't show OCR engine even if pipeline is changed
-            if is_astra_cloud_environment():
-                self._disable_docling_fields_in_cloud(build_config)
-            elif field_value == "standard":
+        elif field_name == "pipeline" and not is_cloud:
+            if field_value == "standard":
                 build_config["ocr_engine"]["show"] = True
                 build_config["ocr_engine"]["value"] = "easyocr"
             else:
@@ -569,7 +604,97 @@ class FileComponent(BaseFileComponent):
                 return self.storage_location[0].get("name", "")
             if isinstance(self.storage_location, dict):
                 return self.storage_location.get("name", "")
-        return "Local"  # Default to Local if not specified
+        return _get_default_storage_location()[0]["name"]
+
+    def _source_path_for_file(self, file: BaseFileComponent.BaseFile) -> str | None:
+        """Return an external connector identity stored with a temporary file."""
+        for data in file.data:
+            source_path = data.data.get(self._SOURCE_FILE_PATH_FIELDNAME)
+            if source_path:
+                return str(source_path)
+        return None
+
+    def _rollup_with_source_paths(
+        self,
+        base_files: list[BaseFileComponent.BaseFile],
+        data_list: list[Data | None],
+    ) -> list[BaseFileComponent.BaseFile]:
+        """Roll up parsed data while restoring external connector identities."""
+        rolled_up = self.rollup_data(base_files, data_list)
+        for file in rolled_up:
+            for data in file.data:
+                source_path = data.data.pop(self._SOURCE_FILE_PATH_FIELDNAME, None)
+                if source_path:
+                    data.data[self.SERVER_FILE_PATH_FIELDNAME] = source_path
+        return rolled_up
+
+    def _load_standard_structured_data(self, file_path: str) -> Data:
+        """Parse XLSX content before external temporary files are removed."""
+        if self._uses_platform_storage_path():
+            dataframe = pd.DataFrame(self.load_files_structured_helper(file_path) or [])
+        else:
+            dataframe = pd.read_excel(file_path)
+        rows = dataframe.astype(object).where(dataframe.notna(), None).to_dict("records")
+        return Data(
+            data={
+                self.SERVER_FILE_PATH_FIELDNAME: file_path,
+                "mimetype": self.XLSX_MIME_TYPE,
+                "text": json.dumps(rows, default=str, allow_nan=False),
+            }
+        )
+
+    def load_files_structured(self) -> DataFrame:
+        """Return structured XLSX rows parsed during file processing."""
+        data_list = self.load_files_core()
+        if not data_list or data_list[0].data.get("mimetype") != self.XLSX_MIME_TYPE:
+            return super().load_files_structured()
+
+        rows = json.loads(data_list[0].data.get("text", "[]"))
+        result = DataFrame(rows)
+        file_path = data_list[0].data.get(self.SERVER_FILE_PATH_FIELDNAME)
+        if file_path:
+            result.attrs["source_file_path"] = str(file_path)
+        self.status = result
+        return result
+
+    def load_files_path(self) -> Message:
+        """Return source identities without exposing connector temporary paths."""
+        files = self._validate_and_resolve_paths()
+        settings = get_settings_service().settings
+        try:
+            paths = []
+            for file in files:
+                source_path = self._source_path_for_file(file)
+                if source_path:
+                    paths.append(source_path)
+                elif settings.storage_type == "s3" or file.path.exists():
+                    paths.append(file.path.as_posix())
+            return Message(text="\n".join(paths))
+        finally:
+            for file in files:
+                if self._source_path_for_file(file) and file.delete_after_processing:
+                    with contextlib.suppress(OSError):
+                        file.path.unlink()
+
+    def _uses_platform_storage_path(self) -> bool:
+        """Return whether resolved paths are opaque keys in platform storage.
+
+        External connectors create local temporary files. Tool-mode local paths
+        are confined before processing. Neither should be reinterpreted as a
+        platform S3 key based on filesystem existence.
+        """
+        settings = get_settings_service().settings
+        return (
+            settings.storage_type == "s3"
+            and self._get_selected_storage_location() not in {"AWS", "Google Drive"}
+            and not getattr(self, "file_path_str", None)
+        )
+
+    def _read_image_bytes(self, file_path: Path) -> bytes:
+        """Read image bytes from the selected path origin."""
+        if self._uses_platform_storage_path():
+            return run_until_complete(read_file_bytes(str(file_path)))
+        return file_path.read_bytes()
 
     def _validate_and_resolve_paths(self) -> list[BaseFileComponent.BaseFile]:
         """Override to handle file_path_str input from tool mode and cloud storage.
@@ -580,6 +705,12 @@ class FileComponent(BaseFileComponent):
         3. path (uploaded file from UI)
         """
         storage_location = self._get_selected_storage_location()
+
+        if is_astra_cloud_environment():
+            self.advanced_mode = False
+            if storage_location == "Local":
+                msg = "Local storage is not available in cloud environment. Please use AWS or Google Drive."
+                raise ValueError(msg)
 
         # Handle AWS S3
         if storage_location == "AWS":
@@ -629,16 +760,14 @@ class FileComponent(BaseFileComponent):
 
     def _read_from_aws_s3(self) -> list[BaseFileComponent.BaseFile]:
         """Read file from AWS S3."""
-        from lfx.base.data.cloud_storage_utils import create_s3_client, validate_aws_credentials
+        from lfx.base.data.cloud_storage_utils import create_s3_client, resolve_aws_s3_config
 
-        # Validate AWS credentials
-        validate_aws_credentials(self)
         if not getattr(self, "s3_file_key", None):
             msg = "S3 File Key is required"
             raise ValueError(msg)
 
-        # Create S3 client
-        s3_client = create_s3_client(self)
+        config = resolve_aws_s3_config(self)
+        s3_client = create_s3_client(self, config=config)
 
         # Download file to temp location
         import tempfile
@@ -649,7 +778,7 @@ class FileComponent(BaseFileComponent):
         with tempfile.NamedTemporaryFile(mode="wb", suffix=file_extension, delete=False) as temp_file:
             temp_file_path = temp_file.name
             try:
-                s3_client.download_fileobj(self.bucket_name, self.s3_file_key, temp_file)
+                s3_client.download_fileobj(config.bucket_name, self.s3_file_key, temp_file)
             except Exception as e:
                 # Clean up temp file on failure
                 with contextlib.suppress(OSError):
@@ -661,7 +790,12 @@ class FileComponent(BaseFileComponent):
         from lfx.schema.data import Data
 
         temp_path = Path(temp_file_path)
-        data_obj = Data(data={self.SERVER_FILE_PATH_FIELDNAME: str(temp_path)})
+        data_obj = Data(
+            data={
+                self.SERVER_FILE_PATH_FIELDNAME: str(temp_path),
+                self._SOURCE_FILE_PATH_FIELDNAME: str(self.s3_file_key),
+            }
+        )
         return [BaseFileComponent.BaseFile(data_obj, temp_path, delete_after_processing=True)]
 
     def _read_from_google_drive(self) -> list[BaseFileComponent.BaseFile]:
@@ -719,7 +853,12 @@ class FileComponent(BaseFileComponent):
         from lfx.schema.data import Data
 
         temp_path = Path(temp_file_path)
-        data_obj = Data(data={self.SERVER_FILE_PATH_FIELDNAME: str(temp_path)})
+        data_obj = Data(
+            data={
+                self.SERVER_FILE_PATH_FIELDNAME: str(temp_path),
+                self._SOURCE_FILE_PATH_FIELDNAME: str(self.file_id),
+            }
+        )
         return [BaseFileComponent.BaseFile(data_obj, temp_path, delete_after_processing=True)]
 
     def _is_docling_compatible(self, file_path: str) -> bool:
@@ -751,7 +890,6 @@ class FileComponent(BaseFileComponent):
             ".tiff",
             ".txt",
             ".xls",
-            ".xlsx",
             ".xhtml",
             ".xml",
             ".webp",
@@ -802,8 +940,7 @@ class FileComponent(BaseFileComponent):
         if not file_path:
             return None
 
-        settings = get_settings_service().settings
-        if settings.storage_type == "s3":
+        if self._uses_platform_storage_path():
             local_path, should_delete = run_until_complete(self._get_local_file_for_docling(file_path))
         else:
             local_path = file_path
@@ -857,7 +994,7 @@ class FileComponent(BaseFileComponent):
                 if pipeline == "standard":
                     try:
                         from docling.datamodel.pipeline_options import PdfPipelineOptions  # type: ignore
-                        from docling.document_converter import PdfFormatOption  # type: ignore
+                        from docling.document_converter import ImageFormatOption, PdfFormatOption  # type: ignore
 
                         pipe = PdfPipelineOptions()
                         pipe.do_ocr = False
@@ -876,7 +1013,7 @@ class FileComponent(BaseFileComponent):
                         if hasattr(input_format, "PDF"):
                             fmt[getattr(input_format, "PDF")] = PdfFormatOption(pipeline_options=pipe)
                         if hasattr(input_format, "IMAGE"):
-                            fmt[getattr(input_format, "IMAGE")] = PdfFormatOption(pipeline_options=pipe)
+                            fmt[getattr(input_format, "IMAGE")] = ImageFormatOption(pipeline_options=pipe)
 
                         return DocumentConverter(format_options=fmt)
                     except Exception:
@@ -887,7 +1024,7 @@ class FileComponent(BaseFileComponent):
                     try:
                         from docling.datamodel.pipeline_options import VlmPipelineOptions
                         from docling.datamodel.vlm_model_specs import GRANITEDOCLING_MLX, GRANITEDOCLING_TRANSFORMERS
-                        from docling.document_converter import PdfFormatOption
+                        from docling.document_converter import ImageFormatOption, PdfFormatOption
                         from docling.pipeline.vlm_pipeline import VlmPipeline
 
                         vl_pipe = VlmPipelineOptions(
@@ -909,7 +1046,7 @@ class FileComponent(BaseFileComponent):
                             pipeline_options=vl_pipe
                         )
                         if hasattr(input_format, "IMAGE"):
-                            fmt[getattr(input_format, "IMAGE")] = PdfFormatOption(
+                            fmt[getattr(input_format, "IMAGE")] = ImageFormatOption(
                             pipeline_cls=VlmPipeline,
                             pipeline_options=vl_pipe
                         )
@@ -1125,20 +1262,11 @@ class FileComponent(BaseFileComponent):
         # Validate image files to detect content/extension mismatches
         # This prevents API errors like "Image does not match the provided media type"
         image_extensions = {"jpeg", "jpg", "png", "gif", "webp", "bmp", "tiff"}
-        settings = get_settings_service().settings
         for file in file_list:
             extension = file.path.suffix[1:].lower()
             if extension in image_extensions:
-                # Read bytes based on storage type
                 try:
-                    if settings.storage_type == "s3":
-                        # For S3 storage, use storage service to read file bytes
-                        file_path_str = str(file.path)
-                        content = run_until_complete(read_file_bytes(file_path_str))
-                    else:
-                        # For local storage, read bytes directly from filesystem
-                        content = file.path.read_bytes()
-
+                    content = self._read_image_bytes(file.path)
                     is_valid, error_msg = validate_image_content_type(
                         str(file.path),
                         content=content,
@@ -1171,6 +1299,8 @@ class FileComponent(BaseFileComponent):
 
         def process_file_standard(file_path: str, *, silent_errors: bool = False) -> Data | None:
             try:
+                if Path(file_path).suffix[1:].lower() in self.STANDARD_STRUCTURED_EXTENSIONS:
+                    return self._load_standard_structured_data(file_path)
                 return parse_text_file_to_data(file_path, silent_errors=silent_errors)
             except FileNotFoundError as e:
                 self.log(f"File not found: {file_path}. Error: {e}")
@@ -1200,7 +1330,7 @@ class FileComponent(BaseFileComponent):
                             "error": "Docling processing returned no result. Check logs for details.",
                         },
                     )
-                    final_return.extend(self.rollup_data([file], [error_data]))
+                    final_return.extend(self._rollup_with_source_paths([file], [error_data]))
                     continue
 
                 # --- UNNEST: expand each element in `doc` to its own Data row
@@ -1216,7 +1346,7 @@ class FileComponent(BaseFileComponent):
                             **{k: v for k, v in payload.items() if k not in ("error", "file_path")},
                         },
                     )
-                    final_return.extend(self.rollup_data([file], [error_data]))
+                    final_return.extend(self._rollup_with_source_paths([file], [error_data]))
                     continue
 
                 doc_rows = payload.get("doc")
@@ -1231,7 +1361,7 @@ class FileComponent(BaseFileComponent):
                         )
                         for item in doc_rows
                     ]
-                    final_return.extend(self.rollup_data([file], rows))
+                    final_return.extend(self._rollup_with_source_paths([file], rows))
                 elif isinstance(doc_rows, list) and not doc_rows:
                     # Empty list - file was processed but no text content found
                     # Create a Data object indicating no content was extracted
@@ -1244,7 +1374,7 @@ class FileComponent(BaseFileComponent):
                             **{k: v for k, v in payload.items() if k != "doc"},
                         },
                     )
-                    final_return.extend(self.rollup_data([file], [empty_data]))
+                    final_return.extend(self._rollup_with_source_paths([file], [empty_data]))
                 else:
                     # If not structured, keep as-is (e.g., markdown export or error dict)
                     # Ensure file_path is set for proper rollup matching
@@ -1255,7 +1385,7 @@ class FileComponent(BaseFileComponent):
                             data=payload,
                             text=getattr(advanced_data, "text", None),
                         )
-                    final_return.extend(self.rollup_data([file], [advanced_data]))
+                    final_return.extend(self._rollup_with_source_paths([file], [advanced_data]))
             return final_return
 
         # Standard multi-file (or single non-advanced) path
@@ -1269,7 +1399,7 @@ class FileComponent(BaseFileComponent):
             load_function=process_file_standard,
             max_concurrency=concurrency,
         )
-        return self.rollup_data(file_list, my_data)
+        return self._rollup_with_source_paths(file_list, my_data)
 
     # ------------------------------ Output helpers -----------------------------------
 

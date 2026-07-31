@@ -294,13 +294,15 @@ class TestSaveToFileComponent(ComponentTestBaseWithoutClient):
                 mock_get_user.return_value = MagicMock()
                 mock_upload.return_value = upload_response
 
-                await make_component("line one").save_to_file()
+                first_result = await make_component("line one").save_to_file()
                 # Staging file must survive so the next call can append to it
                 assert staging.exists()
-                await make_component("line two").save_to_file()
+                second_result = await make_component("line two").save_to_file()
 
             # Content accumulated across both calls — not overwritten
             assert staging.read_text(encoding="utf-8") == "line one\nline two"
+            assert "saved successfully as" in first_result.text
+            assert "appended to" in second_result.text
         finally:
             if staging.exists():
                 staging.unlink()
@@ -752,6 +754,51 @@ class TestSaveToFileComponent(ComponentTestBaseWithoutClient):
         assert result["file_name"]["show"] is True
         assert result["gdrive_format"]["show"] is True
 
+    def test_cloud_replaces_stale_local_selection_and_fields(self, component_class, monkeypatch):
+        """Replace a saved Local selection and render Astra's AWS fields."""
+        monkeypatch.setenv("ASTRA_CLOUD_DISABLE_COMPONENT", "true")
+        component = component_class()
+        build_config = {
+            "storage_location": {
+                "options": [],
+                "value": [{"name": "Local", "icon": "hard-drive"}],
+            },
+            "file_name": {"show": True},
+            "append_mode": {"show": True},
+            "local_format": {"show": True},
+            "aws_format": {"show": False},
+            "gdrive_format": {"show": False},
+            "aws_access_key_id": {"show": False},
+            "aws_secret_access_key": {"show": False},
+            "bucket_name": {"show": False},
+            "aws_region": {"show": False},
+            "s3_prefix": {"show": False},
+            "service_account_key": {"show": False},
+            "folder_id": {"show": False},
+        }
+
+        result = component.update_build_config(
+            build_config,
+            [{"name": "Local", "icon": "hard-drive"}],
+            "storage_location",
+        )
+
+        assert result["storage_location"]["options"] == [
+            {"name": "AWS", "icon": "Amazon"},
+            {"name": "Google Drive", "icon": "google"},
+        ]
+        assert result["storage_location"]["value"] == [{"name": "AWS", "icon": "Amazon"}]
+        assert result["append_mode"]["show"] is False
+        assert result["local_format"]["show"] is False
+        assert result["aws_format"]["show"] is True
+        assert result["aws_access_key_id"] == {"show": True, "advanced": False}
+        assert result["aws_secret_access_key"] == {"show": True, "advanced": False}
+        assert result["bucket_name"] == {"show": True, "advanced": False}
+        assert result["aws_region"] == {"show": True, "advanced": False}
+        assert result["s3_prefix"] == {"show": True, "advanced": False}
+        assert result["gdrive_format"]["show"] is False
+        assert result["service_account_key"]["show"] is False
+
     def test_storage_location_defaults_to_local(self, component_class):
         """Test that storage_location input defaults to Local when component is dropped."""
         storage_input = next(i for i in component_class.inputs if i.name == "storage_location")
@@ -771,6 +818,51 @@ class TestSaveToFileComponent(ComponentTestBaseWithoutClient):
         """Test that storage_location is in advanced controls."""
         storage_input = next(i for i in component_class.inputs if i.name == "storage_location")
         assert storage_input.advanced is True
+
+    def test_s3_inputs_require_external_credentials(self, component_class):
+        """Require explicit external credentials while allowing an environment region."""
+        inputs_by_name = {component_input.name: component_input for component_input in component_class.inputs}
+
+        for input_name in ("aws_access_key_id", "aws_secret_access_key"):
+            assert inputs_by_name[input_name].required is True
+            assert "external bucket" in inputs_by_name[input_name].info
+        assert inputs_by_name["bucket_name"].required is True
+        assert "Platform storage" in inputs_by_name["bucket_name"].info
+        assert "AWS_DEFAULT_REGION" in inputs_by_name["aws_region"].info
+
+    async def test_save_to_aws_uses_explicit_credentials(self, component_class, monkeypatch):
+        """Use explicit external credentials and an environment region."""
+        component = component_class()
+        credential = f"input-credential-{id(component)}"
+        component.set_attributes(
+            {
+                "input": Message(text="external settings"),
+                "file_name": "external-settings",
+                "aws_format": "txt",
+                "aws_access_key_id": "input-access",
+                "aws_secret_access_key": credential,
+                "bucket_name": "external-bucket",
+                "aws_region": "",
+            }
+        )
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "platform-access")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", f"platform-credential-{id(component)}")
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+        s3_client = MagicMock()
+
+        with patch("lfx.base.data.cloud_storage_utils.create_s3_client", return_value=s3_client) as mock_create_client:
+            result = await component._save_to_aws()
+
+        config = mock_create_client.call_args.kwargs["config"]
+        assert config.access_key_id == "input-access"
+        assert config.secret_access_key == credential
+        assert config.bucket_name == "external-bucket"
+        assert config.region_name == "eu-west-1"
+        upload_path, upload_bucket, upload_key = s3_client.upload_file.call_args.args
+        assert upload_bucket == "external-bucket"
+        assert upload_key == "external-settings.txt"
+        assert not Path(upload_path).exists()
+        assert result.text == "File successfully uploaded to s3://external-bucket/external-settings.txt"
 
     def test_get_input_type_raw_pandas_dataframe(self, component_class):
         """Test that a raw pandas DataFrame is auto-wrapped into Langflow DataFrame."""

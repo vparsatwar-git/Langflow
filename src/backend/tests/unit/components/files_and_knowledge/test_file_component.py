@@ -1,11 +1,40 @@
+import asyncio
 import json
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 from langflow.io import Output
+from lfx.base.data.base_file import BaseFileComponent
 from lfx.components.files_and_knowledge.file import FileComponent
+from lfx.schema.data import Data
+
+from tests.base import ComponentTestBaseWithoutClient
+
+
+class FileComponentTestBase(ComponentTestBaseWithoutClient):
+    @pytest.fixture
+    def component_class(self):
+        return FileComponent
+
+    @pytest.fixture
+    def default_kwargs(self, tmp_path):
+        file_path = tmp_path / "default.txt"
+        file_path.write_text("default content", encoding="utf-8")
+        return {
+            "advanced_mode": False,
+            "path": str(file_path),
+            "silent_errors": False,
+            "storage_location": [{"name": "Local"}],
+        }
+
+    @pytest.fixture
+    def file_names_mapping(self):
+        return []
 
 
 class TestFileComponentFrontendMetadata:
@@ -19,7 +48,7 @@ class TestFileComponentFrontendMetadata:
         assert "zip" in path_template["fileTypes"]
 
 
-class TestFileComponentDynamicOutputs:
+class TestFileComponentDynamicOutputs(FileComponentTestBase):
     def test_update_outputs_single_csv_file(self):
         """Test single CSV file shows structured + raw outputs."""
         component = FileComponent()
@@ -128,10 +157,74 @@ class TestFileComponentDynamicOutputs:
         assert result["advanced_mode"]["show"] is False
         assert result["advanced_mode"]["value"] is False
 
+    def test_xlsx_uses_standard_structured_processing(self, component_class, tmp_path):
+        """Keep XLSX usable through its dedicated structured parser."""
+        workbook = tmp_path / "report.xlsx"
+        pd.DataFrame([{"name": "Ada", "score": 9}, {"name": "Grace", "score": None}]).to_excel(
+            workbook,
+            index=False,
+        )
+        component = component_class(
+            path=[str(workbook)],
+            advanced_mode=True,
+            silent_errors=False,
+            storage_location=[{"name": "Local"}],
+        )
+
+        with patch.object(component, "_process_docling_in_subprocess") as process_docling:
+            result = component.load_files_structured()
+        serialized = component._load_standard_structured_data(str(workbook))
+
+        assert "xlsx" in component.VALID_EXTENSIONS
+        assert "xlsx" not in component.DOCLING_ONLY_EXTENSIONS
+        assert component._is_docling_compatible(str(workbook)) is False
+        process_docling.assert_not_called()
+        assert result.iloc[0].to_dict() == {"name": "Ada", "score": 9}
+        assert result.attrs["source_file_path"] == str(workbook)
+        assert json.loads(serialized.data["text"])[1] == {"name": "Grace", "score": None}
+
+    def test_xlsx_errors_respect_silent_errors(self, component_class, tmp_path):
+        """Suppress structured parser failures only when silent errors are enabled."""
+        workbook = tmp_path / "corrupt.xlsx"
+        workbook.write_text("not an XLSX workbook", encoding="utf-8")
+        data = Data(data={FileComponent.SERVER_FILE_PATH_FIELDNAME: str(workbook)})
+        base_file = BaseFileComponent.BaseFile(data, workbook, delete_after_processing=False)
+        component = component_class(
+            advanced_mode=False,
+            concurrency_multithreading=1,
+            silent_errors=True,
+            storage_location=[{"name": "Local"}],
+        )
+
+        with (
+            patch.object(component, "_load_standard_structured_data", side_effect=OSError("unreadable workbook")),
+            patch.object(component, "log") as log,
+        ):
+            result = component.process_files([base_file])
+
+        assert result[0].path == workbook
+        assert result[0].data == []
+        assert any("Unexpected error processing" in call.args[0] for call in log.call_args_list)
+
+        strict_component = component_class(
+            advanced_mode=False,
+            concurrency_multithreading=1,
+            silent_errors=False,
+            storage_location=[{"name": "Local"}],
+        )
+        with (
+            patch.object(
+                strict_component, "_load_standard_structured_data", side_effect=OSError("unreadable workbook")
+            ),
+            patch.object(strict_component, "log"),
+            pytest.raises(OSError, match="unreadable workbook"),
+        ):
+            strict_component.process_files([base_file])
+
     @patch("subprocess.Popen")
-    def test_process_docling_subprocess_success(self, mock_popen):
+    def test_process_docling_subprocess_success(self, mock_popen, component_class):
         """Test successful Docling execution for a valid path containing shell punctuation."""
-        component = FileComponent()
+        component = component_class()
         component.markdown = False
         file_path = "invoice;final.pdf"
 
@@ -157,6 +250,9 @@ class TestFileComponentDynamicOutputs:
         assert result.data["doc"] == mock_result["doc"]
         assert result.data["file_path"] == file_path
         mock_proc.communicate.assert_called_once()
+        child_script = mock_popen.call_args.args[0][3]
+        assert child_script.count('fmt[getattr(input_format, "IMAGE")] = ImageFormatOption(') == 2
+        assert 'fmt[getattr(input_format, "IMAGE")] = PdfFormatOption(' not in child_script
 
     @patch("subprocess.Popen")
     def test_process_docling_subprocess_drains_output_between_heartbeats(self, mock_popen):
@@ -310,7 +406,7 @@ class TestFileComponentDynamicOutputs:
         assert result.text == "Content from file_path_str", "file_path_str should take priority over path"
 
 
-class TestFileComponentToolMode:
+class TestFileComponentToolMode(FileComponentTestBase):
     """Tests for the tool mode functionality of FileComponent."""
 
     def test_get_tool_description_without_files(self):
@@ -463,9 +559,9 @@ class TestFileComponentToolMode:
     # ==================== _get_tools() Tests ====================
 
     @pytest.mark.asyncio
-    async def test_get_tools_returns_tool_without_parameters(self):
-        """Test that _get_tools() creates a tool without file_path_str parameter."""
-        component = FileComponent()
+    async def test_get_tools_exposes_optional_file_path(self, component_class):
+        """Test that _get_tools() exposes an optional file path."""
+        component = component_class()
         component._attributes["path"] = ["flow123/test.pdf"]
 
         tools = await component._get_tools()
@@ -474,10 +570,10 @@ class TestFileComponentToolMode:
         tool = tools[0]
         assert tool.name == "load_files_message"
 
-        # Check that args_schema has no required fields (empty schema)
         schema = tool.args_schema.model_json_schema()
         properties = schema.get("properties", {})
-        assert len(properties) == 0, f"Tool should have no parameters, but has: {properties}"
+        assert set(properties) == {"file_path_str"}
+        assert schema.get("required", []) == []
 
     @pytest.mark.asyncio
     async def test_get_tools_description_includes_filenames(self):
@@ -535,6 +631,91 @@ class TestFileComponentToolMode:
         result = await tool.coroutine()
 
         assert test_content in result
+
+    @pytest.mark.asyncio
+    async def test_tool_execution_reads_supplied_file_path(self, component_class, tmp_path):
+        """Test that a tool call can supply the optional file path."""
+        test_file = tmp_path / "tool_path.txt"
+        test_file.write_text("Content from the tool path.")
+        component = component_class()
+        component._attributes["path"] = []
+        previous_file_path = component.file_path_str
+
+        tools = await component._get_tools()
+        result = await tools[0].coroutine(file_path_str=str(test_file))
+
+        assert result == "Content from the tool path."
+        assert component.file_path_str == previous_file_path
+
+    @pytest.mark.asyncio
+    async def test_concurrent_tool_calls_isolate_file_paths(self, component_class, tmp_path):
+        """Keep concurrent tool paths isolated on independent component copies."""
+        component = component_class()
+        component._attributes["path"] = []
+        tools = await component._get_tools()
+        tool = tools[0]
+        first_path = str(tmp_path / "first.txt")
+        second_path = str(tmp_path / "second.txt")
+        entered_loader = threading.Barrier(2, timeout=5)
+        captured_path = threading.Barrier(2, timeout=5)
+
+        def load_files_message(invocation):
+            entered_loader.wait()
+            result = Data(text=invocation.file_path_str)
+            captured_path.wait()
+            return result
+
+        def invoke_tool(file_path: str) -> str:
+            return asyncio.run(tool.coroutine(file_path_str=file_path))
+
+        with (
+            patch.object(component_class, "load_files_message", load_files_message),
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
+            first = executor.submit(invoke_tool, first_path)
+            second = executor.submit(invoke_tool, second_path)
+            results = {first.result(timeout=10), second.result(timeout=10)}
+
+        assert results == {first_path, second_path}
+        assert component.file_path_str == ""
+
+    @pytest.mark.asyncio
+    async def test_advanced_tool_execution_restores_markdown_mode(self, component_class):
+        """Restore the configured output mode after an advanced tool call."""
+        component = component_class()
+        component._attributes["path"] = []
+        component.advanced_mode = True
+        component.markdown = False
+        advanced_result = MagicMock()
+        advanced_result.get_text.return_value = "Advanced content"
+
+        with patch.object(component_class, "load_files_markdown", return_value=advanced_result):
+            tools = await component._get_tools()
+            result = await tools[0].coroutine()
+
+        assert result == "Advanced content"
+        assert component.markdown is False
+
+    @pytest.mark.asyncio
+    async def test_tool_execution_confines_supplied_file_path_when_restricted(self, component_class, tmp_path):
+        """Keep tool-supplied paths inside the authenticated storage scope."""
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        outside_file = tmp_path / "outside.txt"
+        outside_file.write_text("private")
+        settings_service = MagicMock()
+        settings_service.settings.restrict_local_file_access = True
+        settings_service.settings.config_dir = config_dir
+        settings_service.settings.database_url = ""
+        component = component_class(_user_id="user-1")
+        previous_file_path = component.file_path_str
+
+        tools = await component._get_tools()
+        with patch("lfx.utils.file_path_security.get_settings_service", return_value=settings_service):
+            result = await tools[0].coroutine(file_path_str=str(outside_file))
+
+        assert "outside the authenticated user's storage scope" in result
+        assert component.file_path_str == previous_file_path
 
     # ==================== Error Handling Tests ====================
 
@@ -607,12 +788,17 @@ class TestFileComponentToolMode:
     # ==================== Cloud Storage Temp File Cleanup Tests ====================
 
     @patch("lfx.base.data.cloud_storage_utils.create_s3_client")
-    @patch("lfx.base.data.cloud_storage_utils.validate_aws_credentials")
-    def test_s3_temp_file_cleanup_on_download_failure(self, mock_validate, mock_create_client):  # noqa: ARG002
+    @patch("lfx.base.data.cloud_storage_utils.resolve_aws_s3_config")
+    def test_s3_temp_file_cleanup_on_download_failure(
+        self,
+        mock_resolve_config,
+        mock_create_client,
+        component_class,
+        monkeypatch,
+        tmp_path,
+    ):
         """Test that temp file is cleaned up when S3 download fails."""
-        from pathlib import Path
-
-        component = FileComponent()
+        component = component_class()
         component.set_attributes(
             {
                 "storage_location": [{"name": "AWS"}],
@@ -627,20 +813,62 @@ class TestFileComponentToolMode:
         mock_s3_client = MagicMock()
         mock_s3_client.download_fileobj.side_effect = Exception("S3 download failed")
         mock_create_client.return_value = mock_s3_client
+        mock_resolve_config.return_value.bucket_name = "test-bucket"
 
-        # Track temp files created
-        temp_dir = Path(tempfile.gettempdir())
-        temp_files_before = set(temp_dir.glob("tmp*.txt")) if temp_dir.exists() else set()
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        temp_files_before = set(tmp_path.glob("tmp*.txt"))
 
         # Attempt to read from S3 - should fail and clean up temp file
         with pytest.raises(RuntimeError, match="Failed to download file from S3"):
             component._read_from_aws_s3()
 
-        # Verify no new temp files are left behind
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_files_after = set(Path(temp_dir).glob("tmp*.txt"))
+        temp_files_after = set(tmp_path.glob("tmp*.txt"))
         new_temp_files = temp_files_after - temp_files_before
         assert len(new_temp_files) == 0, f"Temp files not cleaned up: {new_temp_files}"
+
+    def test_s3_inputs_require_external_credentials(self, component_class):
+        """Require explicit external credentials while allowing an environment region."""
+        inputs_by_name = {component_input.name: component_input for component_input in component_class.inputs}
+
+        for input_name in ("aws_access_key_id", "aws_secret_access_key"):
+            assert inputs_by_name[input_name].required is True
+            assert "external bucket" in inputs_by_name[input_name].info
+        assert inputs_by_name["bucket_name"].required is True
+        assert "Platform storage" in inputs_by_name["bucket_name"].info
+        assert "AWS_DEFAULT_REGION" in inputs_by_name["aws_region"].info
+
+    def test_read_from_s3_uses_explicit_credentials(self, component_class, monkeypatch):
+        """Use explicit external credentials and an environment region."""
+        component = component_class()
+        credential = f"input-credential-{id(component)}"
+        component.set_attributes(
+            {
+                "aws_access_key_id": "input-access",
+                "aws_secret_access_key": credential,
+                "bucket_name": "external-bucket",
+                "aws_region": "",
+                "s3_file_key": "folder/test-file.txt",
+            }
+        )
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "platform-access")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", f"platform-credential-{id(component)}")
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+        s3_client = MagicMock()
+
+        with patch("lfx.base.data.cloud_storage_utils.create_s3_client", return_value=s3_client) as mock_create_client:
+            files = component._read_from_aws_s3()
+
+        try:
+            config = mock_create_client.call_args.kwargs["config"]
+            assert config.access_key_id == "input-access"
+            assert config.secret_access_key == credential
+            assert config.bucket_name == "external-bucket"
+            assert config.region_name == "eu-west-1"
+            s3_client.download_fileobj.assert_called_once()
+            assert s3_client.download_fileobj.call_args.args[:2] == ("external-bucket", "folder/test-file.txt")
+            assert files[0].data[0].data[component._SOURCE_FILE_PATH_FIELDNAME] == "folder/test-file.txt"
+        finally:
+            files[0].path.unlink(missing_ok=True)
 
     @patch("lfx.base.data.cloud_storage_utils.create_google_drive_service")
     @pytest.mark.usefixtures("fake_googleapiclient")
@@ -682,8 +910,38 @@ class TestFileComponentToolMode:
         assert len(new_temp_files) == 0, f"Temp files not cleaned up: {new_temp_files}"
 
 
-class TestFileComponentCloudEnvironment:
+class TestFileComponentCloudEnvironment(FileComponentTestBase):
     """Test FileComponent behavior in cloud environments."""
+
+    def test_initial_storage_fields_match_cloud_default(self, monkeypatch):
+        """Render Astra's default AWS selection with matching field visibility."""
+        import importlib
+
+        from lfx.components.files_and_knowledge import file as file_module
+
+        try:
+            with monkeypatch.context() as cloud_environment:
+                cloud_environment.setenv("ASTRA_CLOUD_DISABLE_COMPONENT", "true")
+                cloud_file_module = importlib.reload(file_module)
+                inputs_by_name = {
+                    component_input.name: component_input for component_input in cloud_file_module.FileComponent.inputs
+                }
+
+                assert inputs_by_name["storage_location"].value == [{"name": "AWS", "icon": "Amazon"}]
+                assert inputs_by_name["path"].show is False
+                for input_name in (
+                    "aws_access_key_id",
+                    "aws_secret_access_key",
+                    "bucket_name",
+                    "aws_region",
+                    "s3_file_key",
+                ):
+                    assert inputs_by_name[input_name].show is True
+                    assert inputs_by_name[input_name].advanced is False
+                assert inputs_by_name["service_account_key"].show is False
+                assert inputs_by_name["file_id"].show is False
+        finally:
+            importlib.reload(file_module)
 
     def test_advanced_mode_disabled_in_cloud(self, monkeypatch):
         """Test that advanced_mode and all Docling fields are disabled when ASTRA_CLOUD_DISABLE_COMPONENT is set."""
@@ -754,6 +1012,64 @@ class TestFileComponentCloudEnvironment:
         # Even if pipeline is set to "standard", OCR engine should be disabled in cloud
         assert result["ocr_engine"]["show"] is False
         assert result["ocr_engine"]["value"] == "None"
+
+    def test_local_storage_selection_is_replaced_in_cloud(self, component_class, monkeypatch):
+        """Replace stale Local selections and disable Docling in cloud metadata."""
+        monkeypatch.setenv("ASTRA_CLOUD_DISABLE_COMPONENT", "true")
+        component = component_class()
+        build_config = {
+            "storage_location": {
+                "options": [],
+                "value": [{"name": "Local", "icon": "hard-drive"}],
+            },
+            "advanced_mode": {"show": True, "value": True},
+            "pipeline": {"show": True},
+            "ocr_engine": {"show": True, "value": "easyocr"},
+            "path": {"show": True},
+            "aws_access_key_id": {"show": False},
+            "aws_secret_access_key": {"show": False},
+            "bucket_name": {"show": False},
+            "aws_region": {"show": False},
+            "s3_file_key": {"show": False},
+        }
+
+        result = component.update_build_config(
+            build_config,
+            [{"name": "Local", "icon": "hard-drive"}],
+            "storage_location",
+        )
+
+        assert result["storage_location"]["value"] == [{"name": "AWS", "icon": "Amazon"}]
+        assert result["advanced_mode"] == {"show": False, "value": False}
+        assert result["ocr_engine"] == {"show": False, "value": "None"}
+        assert result["path"]["show"] is False
+        assert result["bucket_name"]["show"] is True
+
+    def test_runtime_rejects_saved_local_selection_in_cloud(self, component_class, monkeypatch):
+        """Reject saved or API-provided Local storage values in cloud."""
+        monkeypatch.setenv("ASTRA_CLOUD_DISABLE_COMPONENT", "true")
+        component = component_class()
+        component.storage_location = [{"name": "Local", "icon": "hard-drive"}]
+        component.advanced_mode = True
+
+        with pytest.raises(ValueError, match="Local storage is not available"):
+            component._validate_and_resolve_paths()
+
+        assert component.advanced_mode is False
+
+    def test_runtime_disables_docling_for_cloud_storage(self, component_class, monkeypatch):
+        """Disable saved or API-provided Docling values before cloud reads."""
+        monkeypatch.setenv("ASTRA_CLOUD_DISABLE_COMPONENT", "true")
+        component = component_class()
+        component.storage_location = [{"name": "AWS", "icon": "Amazon"}]
+        component.advanced_mode = True
+
+        with patch.object(component, "_read_from_aws_s3", return_value=[]) as read_from_s3:
+            result = component._validate_and_resolve_paths()
+
+        assert result == []
+        assert component.advanced_mode is False
+        read_from_s3.assert_called_once_with()
 
 
 class TestFileComponentStorageLocation:
